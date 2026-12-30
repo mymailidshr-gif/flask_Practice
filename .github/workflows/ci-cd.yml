@@ -1,0 +1,298 @@
+
+name: CI-CD
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_REPOSITORY: flask-practice
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        id: python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        id: install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Test
+        id: test
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI_TEST }}
+          SECRET_KEY: test-only
+        run: |
+          case "$MONGO_URI" in
+            */test_student_db|*/test_student_db\?*) ;;
+            *)
+              echo "ERROR: MONGO_URI_TEST must use test_student_db."
+              exit 1
+              ;;
+          esac
+          pytest -v
+
+      - name: Configure AWS credentials
+        id: aws
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image
+        id: build
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+        run: |
+          docker build -t "$IMAGE" .
+
+      - name: Push Docker image to ECR
+        id: push
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+        run: |
+          docker push "$IMAGE"
+
+      - name: Deploy to EC2
+        id: deploy
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+        run: |
+          set -euo pipefail
+
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/key.pem
+          chmod 600 ~/.ssh/key.pem
+
+          SSH="ssh -i $HOME/.ssh/key.pem -o StrictHostKeyChecking=accept-new"
+
+          printf 'MONGO_URI=%s\nSECRET_KEY=%s\n' \
+            "$MONGO_URI" "$SECRET_KEY" |
+            $SSH "$EC2_USER@$EC2_HOST" \
+            'umask 077; cat > app.env'
+
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+          $SSH "$EC2_USER@$EC2_HOST" \
+            "REGISTRY='$REGISTRY' IMAGE='$IMAGE' AWS_REGION='$AWS_REGION' bash -s" <<'REMOTE'
+          set -euo pipefail
+
+          echo "Logging in to ECR..."
+          aws ecr get-login-password --region "$AWS_REGION" |
+            docker login --username AWS --password-stdin "$REGISTRY"
+
+          echo "Pulling new image..."
+          docker pull "$IMAGE"
+
+          OLD_IMAGE=$(docker inspect --format='{{.Config.Image}}' flask-app 2>/dev/null || true)
+
+          echo "Starting candidate container..."
+          docker rm -f flask-app-candidate 2>/dev/null || true
+
+          docker run -d \
+            --name flask-app-candidate \
+            --env-file app.env \
+            -p 127.0.0.1:5001:5000 \
+            "$IMAGE"
+
+          CANDIDATE_OK=false
+
+          for i in $(seq 1 12); do
+            if curl -fsS --max-time 5 http://localhost:5001/health; then
+              CANDIDATE_OK=true
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "$CANDIDATE_OK" != "true" ]; then
+            echo "Candidate health check failed."
+            docker logs --tail 50 flask-app-candidate || true
+            docker rm -f flask-app-candidate || true
+            exit 1
+          fi
+
+          echo "Candidate is healthy. Switching production container..."
+
+          docker rm -f flask-app-candidate
+
+          docker rm -f flask-app 2>/dev/null || true
+
+          if ! docker run -d \
+            --name flask-app \
+            --restart unless-stopped \
+            --env-file app.env \
+            -p 5000:5000 \
+            "$IMAGE"; then
+
+            echo "New container failed. Attempting rollback."
+
+            if [ -n "$OLD_IMAGE" ]; then
+              docker run -d \
+                --name flask-app \
+                --restart unless-stopped \
+                --env-file app.env \
+                -p 5000:5000 \
+                "$OLD_IMAGE" || true
+            fi
+
+            exit 1
+          fi
+
+          FINAL_OK=false
+
+          for i in $(seq 1 12); do
+            if curl -fsS --max-time 5 http://localhost:5000/health; then
+              FINAL_OK=true
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "$FINAL_OK" != "true" ]; then
+            echo "Production health check failed."
+            docker logs --tail 50 flask-app || true
+            docker rm -f flask-app || true
+
+            if [ -n "$OLD_IMAGE" ]; then
+              echo "Rolling back to previous image..."
+              docker run -d \
+                --name flask-app \
+                --restart unless-stopped \
+                --env-file app.env \
+                -p 5000:5000 \
+                "$OLD_IMAGE" || true
+            fi
+
+            exit 1
+          fi
+
+          echo "Deployment successful."
+          REMOTE
+
+      - name: Verify EC2 health
+        id: verify
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          set -euo pipefail
+
+          for i in $(seq 1 12); do
+            if ssh -i ~/.ssh/key.pem \
+              -o StrictHostKeyChecking=accept-new \
+              "$EC2_USER@$EC2_HOST" \
+              'curl -fsS --max-time 5 http://localhost:5000/health'; then
+              echo "EC2 health verification successful."
+              exit 0
+            fi
+            sleep 5
+          done
+
+          ssh -i ~/.ssh/key.pem \
+            "$EC2_USER@$EC2_HOST" \
+            'docker logs --tail 50 flask-app' || true
+
+          exit 1
+
+      - name: Notify by email
+        id: notify
+        if: always()
+        env:
+          STEPS: ${{ toJSON(steps) }}
+          STATUS: ${{ job.status }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import smtplib
+          import ssl
+          from email.message import EmailMessage
+
+          env = os.environ
+          steps = json.loads(env["STEPS"])
+
+          failed = next(
+              (
+                  name for name, step in steps.items()
+                  if step["outcome"] == "failure"
+              ),
+              "job setup, cancellation or unknown stage"
+          )
+
+          sha = env["GITHUB_SHA"]
+          branch = env["GITHUB_REF_NAME"]
+          success = env["STATUS"] == "success"
+
+          msg = EmailMessage()
+          msg["From"] = env["SMTP_USERNAME"]
+          msg["To"] = env["EMAIL_TO"]
+
+          if success:
+              msg["Subject"] = f"DEPLOYED {sha[:7]} on {branch}"
+              body = (
+                  "Deployment succeeded.\n\n"
+                  f"Commit: {sha}\n"
+                  f"Branch: {branch}\n"
+                  f"Image: {env['ECR_REPOSITORY']}:{env['IMAGE_TAG']}\n"
+                  f"EC2 target: {env['EC2_HOST']}\n"
+                  f"Workflow: {env['RUN_URL']}\n"
+              )
+          else:
+              msg["Subject"] = f"FAILED at {failed} - {sha[:7]}"
+              body = (
+                  f"Pipeline status: {env['STATUS']}\n\n"
+                  f"Failed stage: {failed}\n"
+                  f"Commit: {sha}\n"
+                  f"Branch: {branch}\n"
+                  f"Workflow logs: {env['RUN_URL']}\n"
+              )
+
+          msg.set_content(body)
+
+          with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as server:
+              server.starttls(context=ssl.create_default_context())
+              server.login(
+                  env["SMTP_USERNAME"],
+                  env["SMTP_PASSWORD"]
+              )
+              server.send_message(msg)
+
+          print("Email notification sent successfully.")
+          PY

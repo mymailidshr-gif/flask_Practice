@@ -132,3 +132,42 @@ MIT License
 
 
 
+
+---
+
+## CI/CD Pipeline (GitHub Actions)
+
+File: `.github/workflows/ci-cd.yml`. It runs on every push to `main`:
+Checkout → Install → Test → Build → Push to ECR → Deploy to EC2 → Verify `/health` → Email.
+A failed stage stops the later stages; the email is still sent.
+
+### Prerequisites
+- ECR repository `flask-practice` in `ap-south-1`
+- EC2 (Amazon Linux 2023) with Docker, `ec2-user` in the `docker` group, and an instance role with `AmazonEC2ContainerRegistryReadOnly`
+- IAM user for the pipeline with `AmazonEC2ContainerRegistryPowerUser` (scope it to this repository in real projects)
+- MongoDB (for example Atlas) reachable from the EC2 instance
+- Security group: port 5000 for the web app; port 22 for SSH
+
+### GitHub secrets
+| Secret | Value |
+|---|---|
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Pipeline IAM user keys |
+| `EC2_HOST`, `EC2_USER`, `EC2_SSH_KEY` | Public IP, `ec2-user`, private key contents |
+| `MONGO_URI`, `SECRET_KEY` | Application settings |
+| `MONGO_URI_TEST` | Separate test database ending in `/test_student_db` (tests delete its data). The app always uses TLS, so use Atlas |
+| `SMTP_USERNAME`, `SMTP_PASSWORD`, `EMAIL_TO` | Gmail address, app password, recipient |
+
+### Deploy method
+SSH, because it is simple to set up and debug. GitHub-hosted runners have changing IP addresses, so port 22 is open to `0.0.0.0/0` with key-only login. This is a trade-off for a learning setup; SSM would remove the need to open port 22.
+
+### Manual deployment (if the pipeline is unavailable)
+On the EC2 instance, with `app.env` holding `MONGO_URI` and `SECRET_KEY`:
+```bash
+REGISTRY=<account-id>.dkr.ecr.ap-south-1.amazonaws.com
+IMAGE=$REGISTRY/flask-practice:<commit-sha>
+aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin $REGISTRY
+docker pull $IMAGE
+docker rm -f flask-app
+docker run -d --name flask-app --restart unless-stopped --env-file app.env -p 5000:5000 $IMAGE
+curl http://localhost:5000/health
+```
